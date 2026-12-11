@@ -1,4 +1,6 @@
 [user]
+  name = Braulio Oliveira
+  email = brauliobo@gmail.com
   # not good to force this globally, you should use the right name/email in each context
   #email = brauliobo@gmail.com
   #name = Braulio Bhavamitra
@@ -38,7 +40,7 @@
   #pager = more -p
 
 [mergetool "vimdiff3"]
-  cmd = vim -u ~/.vimrc -f -d -c \"wincmd J\" \"$MERGED\" \"$LOCAL\" \"$BASE\" \"$REMOTE\"
+  cmd = nvim -f -d -c \"wincmd J\" \"$MERGED\" \"$LOCAL\" \"$BASE\" \"$REMOTE\"
 
 [alias]
   root = rev-parse --show-toplevel
@@ -61,11 +63,14 @@
   atheirs = "!f() { (git reset $* >/dev/null); git theirs $* && git add $*; }; f"
 
   ci = commit
-  cif = "!f() { vim $1; git ci $1; }; f"
+  cif = "!f() { nvim $1; git ci $1; }; f"
   cie = commit --allow-empty
   cia = commit -a
   cam = commit --amend
   cama = commit --amend -a
+
+  wt = worktree
+  wtl = worktree list
 
   cl = clean
   cldf = clean -df
@@ -228,9 +233,9 @@
 
   mt = mergetool
 
-  vm = !vim `git unmerged`
-  vmo = !vim `git modified`
-  vt = !vim `git untracked`
+  vm           = !nvim `git unmerged`
+  vmo          = !nvim `git modified`
+  vt           = !nvim `git untracked`
   vim-unmerged = !git vm # deprecated
 
   current = rev-parse --abbrev-ref HEAD
@@ -296,3 +301,4 @@
 
 [url "https://"]
 	insteadOf = git://
+
