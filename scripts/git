@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Transparent CoW/reflink wrapper for `git worktree add`.
+# Uses `cp --reflink=auto` (ZFS copy_file_range block cloning, Btrfs/XFS FICLONE)
+# from any existing peer worktree on the same filesystem, falling back cleanly to
+# plain `git worktree add` for everything else. Set GIT_WORKTREE_NO_COW=1 to disable.
+
+find_real_git() {
+  local self dir cand cand_real
+  self=$(realpath -- "$0" 2>/dev/null || readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
+  local IFS=:
+  for dir in $PATH; do
+    [ -z "$dir" ] && dir=.
+    cand="$dir/git"
+    if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+      cand_real=$(realpath -- "$cand" 2>/dev/null || readlink -f -- "$cand" 2>/dev/null || printf '%s' "$cand")
+      if [ "$cand_real" != "$self" ]; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    fi
+  done
+  printf '%s\n' "/usr/bin/git"
+}
+
+# Fast path (zero subshells) for all non-`worktree` invocations.
+fast_has_worktree=0
+if [ "${GIT_WORKTREE_NO_COW:-0}" != "1" ]; then
+  for _arg in "$@"; do
+    if [ "$_arg" = "worktree" ]; then
+      fast_has_worktree=1
+      break
+    fi
+  done
+fi
+
+if [ "$fast_has_worktree" -eq 0 ]; then
+  if [ -x /usr/bin/git ] && [ "$0" != "/usr/bin/git" ]; then
+    exec /usr/bin/git "$@"
+  fi
+  exec "$(find_real_git)" "$@"
+fi
+
+REAL_GIT=$(find_real_git)
+
+# Parse global git options before the subcommand.
+GLOBAL_ARGS=()
+WORK_DIR="$PWD"
+i=1
+argc=$#
+while [ "$i" -le "$argc" ]; do
+  arg="${!i}"
+  case "$arg" in
+    -C)
+      if [ $((i + 1)) -gt "$argc" ]; then exec "$REAL_GIT" "$@"; fi
+      i=$((i + 1))
+      next="${!i}"
+      GLOBAL_ARGS+=(-C "$next")
+      WORK_DIR=$(cd -- "$WORK_DIR" && cd -- "$next" && pwd) || exec "$REAL_GIT" "$@"
+      ;;
+    -c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--exec-path)
+      if [ $((i + 1)) -gt "$argc" ]; then exec "$REAL_GIT" "$@"; fi
+      i=$((i + 1))
+      GLOBAL_ARGS+=("$arg" "${!i}")
+      ;;
+    --)
+      exec "$REAL_GIT" "$@"
+      ;;
+    -*)
+      GLOBAL_ARGS+=("$arg")
+      ;;
+    *)
+      break
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+# Only intercept `git ... worktree add ...`.
+if [ "$i" -gt "$argc" ] || [ "${!i}" != "worktree" ]; then
+  exec "$REAL_GIT" "$@"
+fi
+i=$((i + 1))
+if [ "$i" -gt "$argc" ] || [ "${!i}" != "add" ]; then
+  exec "$REAL_GIT" "$@"
+fi
+i=$((i + 1))
+
+ADD_ARGS=("${@:$i}")
+
+# Parse `worktree add` args to find <dest> and skip unsupported flags.
+dest=""
+j=0
+add_argc=${#ADD_ARGS[@]}
+end_opts=0
+while [ "$j" -lt "$add_argc" ]; do
+  a="${ADD_ARGS[$j]}"
+  if [ "$end_opts" -eq 0 ]; then
+    case "$a" in
+      -h|--help|--no-checkout|--orphan)
+        exec "$REAL_GIT" "$@"
+        ;;
+      -b|-B|--reason)
+        j=$((j + 2))
+        continue
+        ;;
+      --)
+        end_opts=1
+        j=$((j + 1))
+        continue
+        ;;
+      -*)
+        j=$((j + 1))
+        continue
+        ;;
+    esac
+  fi
+  dest="$a"
+  break
+done
+
+if [ -z "$dest" ]; then
+  exec "$REAL_GIT" "$@"
+fi
+
+if [[ "$dest" == /* ]]; then
+  DEST_ABS="$dest"
+else
+  DEST_ABS="$WORK_DIR/$dest"
+fi
+
+# Determine target filesystem device ID from nearest existing ancestor.
+ancestor="$DEST_ABS"
+while [ ! -e "$ancestor" ]; do
+  parent=$(dirname -- "$ancestor")
+  if [ "$parent" = "$ancestor" ]; then break; fi
+  ancestor="$parent"
+done
+DEST_DEV=$(stat -c %d -- "$ancestor" 2>/dev/null) || exec "$REAL_GIT" "$@"
+
+# Pick an existing non-bare, non-sparse worktree on the same filesystem.
+# Prefer the current worktree if it is on the same filesystem.
+pick_source_worktree() {
+  local cur_top wt_path wt_bare dev fallback=""
+  cur_top=$("$REAL_GIT" "${GLOBAL_ARGS[@]}" rev-parse --show-toplevel 2>/dev/null || true)
+
+  if [ -n "$cur_top" ] && [ -e "$cur_top/.git" ]; then
+    dev=$(stat -c %d -- "$cur_top" 2>/dev/null || true)
+    if [ "$dev" = "$DEST_DEV" ] &&
+       [ "$("$REAL_GIT" -C "$cur_top" config --bool core.sparseCheckout 2>/dev/null || echo false)" != "true" ]; then
+      printf '%s\n' "$cur_top"
+      return 0
+    fi
+  fi
+
+  wt_path=""
+  wt_bare=0
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*)
+        wt_path="${line#worktree }"
+        wt_bare=0
+        ;;
+      "bare")
+        wt_bare=1
+        ;;
+      "")
+        if [ -n "$wt_path" ] && [ "$wt_bare" -eq 0 ] && [ -e "$wt_path/.git" ]; then
+          dev=$(stat -c %d -- "$wt_path" 2>/dev/null || true)
+          if [ "$dev" = "$DEST_DEV" ] &&
+             [ "$("$REAL_GIT" -C "$wt_path" config --bool core.sparseCheckout 2>/dev/null || echo false)" != "true" ]; then
+            fallback="$wt_path"
+            break
+          fi
+        fi
+        wt_path=""
+        wt_bare=0
+        ;;
+    esac
+  done < <("$REAL_GIT" "${GLOBAL_ARGS[@]}" worktree list --porcelain 2>/dev/null; printf '\n')
+
+  if [ -n "$fallback" ]; then
+    printf '%s\n' "$fallback"
+    return 0
+  fi
+  return 1
+}
+
+SRC_WT=$(pick_source_worktree) || exec "$REAL_GIT" "$@"
+
+# Create worktree metadata + branch without checking out files yet.
+"$REAL_GIT" "${GLOBAL_ARGS[@]}" worktree add --no-checkout "${ADD_ARGS[@]}" || exit $?
+
+# Ensure target HEAD exists before attempting CoW clone.
+if "$REAL_GIT" -C "$DEST_ABS" rev-parse --verify -q HEAD >/dev/null 2>&1 &&
+   "$REAL_GIT" -C "$SRC_WT" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  # Reflink regular tracked files that have identical mode & blob SHA in both
+  # source and target HEAD and are clean in the source worktree.
+  (
+    cd -- "$SRC_WT" &&
+    comm -23 -z \
+      <(comm -12 -z \
+          <("$REAL_GIT" ls-tree -r -z HEAD | grep -z '^100[67][45][45] blob ' | LC_ALL=C sort -z) \
+          <("$REAL_GIT" -C "$DEST_ABS" ls-tree -r -z HEAD | grep -z '^100[67][45][45] blob ' | LC_ALL=C sort -z) \
+        | cut -z -f2- | LC_ALL=C sort -z) \
+      <("$REAL_GIT" diff-files --name-only -z | LC_ALL=C sort -z) \
+    | xargs -0 -r cp -a --reflink=auto --parents -t "$DEST_ABS"
+  ) 2>/dev/null || true
+
+  # Populate index from HEAD, stat-cache the reflinked files, then checkout
+  # only files that were not cloned (differing files, symlinks, dirty-in-source).
+  "$REAL_GIT" -C "$DEST_ABS" read-tree HEAD || exit $?
+  "$REAL_GIT" -C "$DEST_ABS" update-index -q --refresh || true
+  "$REAL_GIT" -C "$DEST_ABS" checkout-index -a -q || true
+
+  # Self-heal any file that mutated concurrently in SRC_WT during cp.
+  "$REAL_GIT" -C "$DEST_ABS" diff-files --name-only -z \
+    | xargs -0 -r "$REAL_GIT" -C "$DEST_ABS" checkout-index -f -- 2>/dev/null || true
+  "$REAL_GIT" -C "$DEST_ABS" update-index -q --refresh || true
+else
+  "$REAL_GIT" -C "$DEST_ABS" checkout -q -f HEAD 2>/dev/null || true
+fi
